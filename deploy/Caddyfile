@@ -1,0 +1,4 @@
+# Automatic HTTPS for $DOMAIN. No access log, so the secret URL is not written to disk.
+{$DOMAIN} {
+	reverse_proxy mcp:8000
+}

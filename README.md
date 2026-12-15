@@ -106,6 +106,36 @@ Without this setup, you'll likely run into errors like:
 
 > `Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work.`
 
+### Hosting on a server (remote MCP)
+
+You can run the bridge and the MCP server on a server (a VPS with Docker), and connect to it from Claude Code, Claude Desktop or claude.ai. Each deployment is one WhatsApp account: yours.
+
+1. Point a DNS record (e.g. `whatsapp.example.com`) at the server, and open ports 80 and 443.
+2. On the server, clone this repo and create `.env`:
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Set `DOMAIN` to your hostname. Set `MCP_TOKEN` to the output of `openssl rand -hex 32`.
+3. Start everything:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   Then open `https://<DOMAIN>/<MCP_TOKEN>/qr` in a browser, and scan the code from WhatsApp → Settings → Linked Devices. The page updates itself as the codes change. The same code also prints in `docker compose logs -f bridge`.
+
+4. Your MCP URL is `https://<DOMAIN>/<MCP_TOKEN>/mcp`. Connect to it:
+   - **Claude Code:** `claude mcp add --transport http whatsapp https://<DOMAIN>/<MCP_TOKEN>/mcp`
+   - **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector, and paste the URL.
+
+**The URL is the password.** Anyone who has it can read and send your WhatsApp messages. Keep it private. If it leaks, change `MCP_TOKEN` and run `docker compose up -d`. Only Caddy (HTTPS) is exposed. The bridge's REST API stays on the internal Docker network.
+
+Limits in hosted mode: `send_file` and `send_audio_message` take a file path on the server. `download_media` saves the file on the server (under `whatsapp-bridge/store/`), and Claude can't read it from there.
+
+Without `MCP_TOKEN`, `main.py` runs over stdio as before, so local setups are unchanged.
+
 ## Architecture Overview
 
 This application consists of two main components:

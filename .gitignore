@@ -1,3 +1,6 @@
 *.db
 claude_desktop_config.json
-whatsapp.log
+whatsapp.log.env
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

@@ -1,0 +1,33 @@
+# Hosted mode: `cp .env.example .env`, fill it in, then `docker compose up -d --build`.
+services:
+  bridge:
+    build: ./whatsapp-bridge
+    restart: unless-stopped
+    volumes:
+      - ./whatsapp-bridge/store:/app/store
+    # no ports: its REST API has no auth and is only reachable by the mcp service
+
+  mcp:
+    build: ./whatsapp-mcp-server
+    restart: unless-stopped
+    depends_on: [bridge]
+    environment:
+      MCP_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
+      MESSAGES_DB_PATH: /store/messages.db
+      WHATSAPP_API_BASE_URL: http://bridge:8080/api
+    volumes:
+      - ./whatsapp-bridge/store:/store
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [mcp]
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+volumes:
+  caddy_data:

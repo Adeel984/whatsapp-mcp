@@ -1,3 +1,6 @@
+import logging
+import os
+import sys
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 from whatsapp import (
@@ -15,10 +18,100 @@ from whatsapp import (
     download_media as whatsapp_download_media
 )
 
-# Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+# MCP_TOKEN set -> serve over HTTP at /<MCP_TOKEN>/mcp (the secret URL is the auth).
+# Unset -> stdio, for local use as before.
+MCP_TOKEN = os.environ.get("MCP_TOKEN")
+if MCP_TOKEN is not None and (len(MCP_TOKEN) < 32 or not MCP_TOKEN.isalnum()):
+    sys.exit("MCP_TOKEN must be at least 32 letters/digits, e.g. `openssl rand -hex 32`")
+if MCP_TOKEN:
+    logging.getLogger("uvicorn.access").addFilter(lambda record: False)  # access log would print the secret URL
 
-@mcp.tool()
+# ponytail: secret-URL auth, fine for one owner; switch to OAuth (auth= / token_verifier=) before sharing with others
+mcp = FastMCP(
+    "whatsapp",
+    host=os.environ.get("MCP_HOST", "0.0.0.0"),
+    port=int(os.environ.get("MCP_PORT", "8000")),
+    streamable_http_path=f"/{MCP_TOKEN}/mcp",
+) if MCP_TOKEN else FastMCP("whatsapp")
+
+QR_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex">
+{refresh}<title>Link WhatsApp</title>
+<style>
+:root{{color-scheme:light dark;font-family:system-ui,sans-serif}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;box-sizing:border-box}}
+main{{max-width:22rem;text-align:center}}
+h1{{font-size:1.25rem;margin:0 0 .75rem}}
+p{{margin:.5rem 0;line-height:1.5}}
+.hint{{opacity:.7;font-size:.875rem}}
+img{{display:block;width:100%;max-width:18rem;margin:0 auto 1rem;background:#fff;image-rendering:pixelated}}
+a{{color:inherit}}
+button{{font:inherit;margin:1rem 0 .5rem;padding:.5rem 1.25rem;border:1px solid currentColor;border-radius:6px;
+  background:none;color:light-dark(#b3261e,#ff8a80);cursor:pointer}}
+button:hover{{background:light-dark(#b3261e14,#ff8a801f)}}
+</style></head><body><main>{body}</main></body></html>"""
+
+if MCP_TOKEN:
+    import html
+    import httpx
+    from starlette.requests import Request
+    from starlette.responses import HTMLResponse
+    from whatsapp import WHATSAPP_API_BASE_URL
+
+    @mcp.custom_route(f"/{MCP_TOKEN}/qr", methods=["GET"])
+    async def qr_page(request: Request) -> HTMLResponse:
+        """Browser page for linking WhatsApp: shows the bridge's current QR code and reloads itself."""
+        try:
+            async with httpx.AsyncClient(timeout=5) as http:
+                state = (await http.get(f"{WHATSAPP_API_BASE_URL}/qr")).json()
+        except (httpx.HTTPError, ValueError):
+            state = {"status": "unreachable"}
+
+        refresh = '<meta http-equiv="refresh" content="5">\n'
+        status = state.get("status")
+        if status == "linked":
+            refresh = ""
+            body = ("<h1>WhatsApp is linked</h1><p>Claude can read and send messages on this account.</p>"
+                    f'<form method="post" action="/{MCP_TOKEN}/qr/logout" '
+                    """onsubmit="return confirm('Log out of WhatsApp on this server? The synced messages will be deleted.')">"""
+                    '<button type="submit">Log out</button></form>'
+                    '<p class="hint">Unlinks this server from WhatsApp and deletes the messages it synced. '
+                    "You can link again afterwards.</p>")
+        elif status == "scan":
+            body = (f'<img src="data:image/png;base64,{state["png"]}" alt="WhatsApp pairing QR code">'
+                    "<h1>Link WhatsApp</h1>"
+                    "<p>On your phone, open WhatsApp → Settings → Linked devices → Link a device, and scan this code.</p>"
+                    '<p class="hint">The code changes every 20 seconds. This page updates itself.</p>')
+        elif status == "waiting":
+            body = '<h1>Getting a new code…</h1><p class="hint">This takes a few seconds.</p>'
+        else:
+            body = "<h1>Can't reach the WhatsApp bridge</h1><p class=\"hint\">Retrying every few seconds.</p>"
+        return HTMLResponse(QR_PAGE.format(refresh=refresh, body=body), headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route(f"/{MCP_TOKEN}/qr/logout", methods=["POST"])
+    async def qr_logout(request: Request) -> HTMLResponse:
+        """Log out of WhatsApp (the bridge deletes the synced data and restarts pairing), then return to the QR page."""
+        back = f"/{MCP_TOKEN}/qr"
+        try:
+            async with httpx.AsyncClient(timeout=15) as http:
+                resp = await http.post(f"{WHATSAPP_API_BASE_URL}/logout")
+            # 409: already not linked, nothing to log out
+            error = None if resp.is_success or resp.status_code == 409 else resp.json().get("error", resp.text)
+        except (httpx.HTTPError, ValueError) as e:
+            error = str(e) or type(e).__name__
+        if error:
+            body = (f'<h1>Couldn\'t log out</h1><p class="hint">{html.escape(error)}</p>'
+                    f'<p><a href="{back}">Back</a></p>')
+            return HTMLResponse(QR_PAGE.format(refresh="", body=body), status_code=502, headers={"Cache-Control": "no-store"})
+        body = '<h1>Logged out</h1><p class="hint">The synced messages were deleted. Getting a new QR code…</p>'
+        refresh = f'<meta http-equiv="refresh" content="3;url={back}">\n'
+        return HTMLResponse(QR_PAGE.format(refresh=refresh, body=body), headers={"Cache-Control": "no-store"})
+
+# structured_output=False: the return hints below don't match what the functions return (str, dataclasses),
+# and mcp>=1.10 rejects mismatches. Send results as JSON text, as mcp 1.6 did.
+@mcp.tool(structured_output=False)
 def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
     
@@ -28,7 +121,7 @@ def search_contacts(query: str) -> List[Dict[str, Any]]:
     contacts = whatsapp_search_contacts(query)
     return contacts
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def list_messages(
     after: Optional[str] = None,
     before: Optional[str] = None,
@@ -44,10 +137,10 @@ def list_messages(
     """Get WhatsApp messages matching specified criteria with optional context.
     
     Args:
-        after: Optional ISO-8601 formatted string to only return messages after this date
-        before: Optional ISO-8601 formatted string to only return messages before this date
-        sender_phone_number: Optional phone number to filter messages by sender
-        chat_jid: Optional chat JID to filter messages by chat
+        after: Optional ISO-8601 date/time to only return messages after it. Times are UTC unless the value has an offset (e.g. 2026-12-14T17:00:00+05:00)
+        before: Optional ISO-8601 date/time to only return messages before it. Times are UTC unless the value has an offset
+        sender_phone_number: Optional phone number (or LID) to filter messages by sender
+        chat_jid: Optional chat JID to filter messages by chat; a phone JID also matches the person's LID chat
         query: Optional search term to filter messages by content
         limit: Maximum number of messages to return (default 20)
         page: Page number for pagination (default 0)
@@ -69,7 +162,7 @@ def list_messages(
     )
     return messages
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def list_chats(
     query: Optional[str] = None,
     limit: int = 20,
@@ -95,7 +188,7 @@ def list_chats(
     )
     return chats
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
     
@@ -106,7 +199,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
     chat = whatsapp_get_chat(chat_jid, include_last_message)
     return chat
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by sender phone number.
     
@@ -116,7 +209,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
     return chat
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
     """Get all WhatsApp chats involving the contact.
     
@@ -128,7 +221,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
     chats = whatsapp_get_contact_chats(jid, limit, page)
     return chats
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def get_last_interaction(jid: str) -> str:
     """Get most recent WhatsApp message involving the contact.
     
@@ -138,7 +231,7 @@ def get_last_interaction(jid: str) -> str:
     message = whatsapp_get_last_interaction(jid)
     return message
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def get_message_context(
     message_id: str,
     before: int = 5,
@@ -154,7 +247,7 @@ def get_message_context(
     context = whatsapp_get_message_context(message_id, before, after)
     return context
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def send_message(
     recipient: str,
     message: str
@@ -183,7 +276,7 @@ def send_message(
         "message": status_message
     }
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
     
@@ -203,7 +296,7 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
     
@@ -221,7 +314,7 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
     
@@ -248,4 +341,4 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
 
 if __name__ == "__main__":
     # Initialize and run the server
-    mcp.run(transport='stdio')
+    mcp.run(transport="streamable-http" if MCP_TOKEN else "stdio")
