@@ -963,35 +963,40 @@ func main() {
 
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone.
-		// Each QR channel gives a batch of codes; when it times out, start a new batch.
-		for client.Store.ID == nil {
-			qrChan, _ := client.GetQRChannel(context.Background())
-			err = client.Connect()
-			if err != nil {
-				logger.Errorf("Failed to connect: %v", err)
-				return
-			}
+		// No ID stored, this is a new client, need to pair with phone
+		qrChan, err := client.GetQRChannel(context.Background())
+		if err != nil {
+			logger.Errorf("Failed to get QR channel: %v", err)
+			return
+		}
+		if err := client.Connect(); err != nil {
+			logger.Errorf("Failed to connect: %v", err)
+			return
+		}
 
-			lastEvent := ""
-			for evt := range qrChan {
-				lastEvent = evt.Event
+		// Show codes until a phone scans one. When the batch expires, or codes stop arriving (they are
+		// at most 60s apart), exit and let the restart policy begin a new batch. Don't reconnect this
+		// client: whatsmeow disconnects it shortly *after* closing qrChan, which can kill the new connection.
+		for open := true; open; {
+			select {
+			case evt, ok := <-qrChan:
+				open = ok
 				if evt.Event == "code" {
 					currentQR.Store(evt.Code)
 					fmt.Println("\nScan this QR code with your WhatsApp app:")
 					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				} else if ok {
+					logger.Infof("Pairing ended: %s", evt.Event)
 				}
+			case <-time.After(90 * time.Second):
+				logger.Warnf("No QR code received for 90s")
+				open = false
 			}
-			currentQR.Store("")
-
-			if client.Store.ID == nil {
-				client.Disconnect()
-				if lastEvent != "timeout" {
-					logger.Errorf("Pairing failed: %s", lastEvent)
-					return
-				}
-				logger.Infof("QR codes expired, generating new ones")
-			}
+		}
+		currentQR.Store("")
+		if client.Store.ID == nil {
+			logger.Infof("Not paired, exiting so a restart can show new QR codes")
+			return
 		}
 		fmt.Println("\nSuccessfully connected and authenticated!")
 	} else {
